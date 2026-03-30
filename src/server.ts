@@ -3,13 +3,14 @@ import { createServer } from 'node:http';
 import { Server } from 'socket.io';
 import cors from 'cors';
 import fs from 'node:fs';
+import path from 'node:path';
 import chalk from 'chalk';
 import { createActor } from 'xstate';
 import { agentMachine } from './core/orchestrator.js';
 import { db } from './core/db.js';
 import type { BuilderOutput } from './core/schemas.js';
 import { AuditLogger } from './core/audit.js';
-import { getWorkspaceContext, listWorkspaceFiles, getGitDiff, listWorkspaceFilesAtStep, readWorkspaceFileAtStep } from './core/tools.js';
+import { getWorkspaceContext, listWorkspaceFiles, listWorkspaceFilesAtStep, readWorkspaceFileAtStep } from './core/tools.js';
 import { createWorkspace, deleteWorkspace, cleanupOrphanedWorkspaces } from './core/memory.js';
 import { WorkflowController } from './core/controller.js';
 import { DockerSandboxManager } from './sandbox/docker.js';
@@ -25,9 +26,39 @@ const io = new Server(httpServer, {
   cors: { origin: '*' }
 });
 
-const activeRuns = new Map<string, { actor: ReturnType<typeof createActor>, controller: WorkflowController }>();
+const activeRuns = new Map<string, { actor: ReturnType<typeof createActor>, controller: WorkflowController, timeout?: NodeJS.Timeout }>();
 
 const PORT = process.env.PORT || 3001;
+
+function registerActiveRun(runId: string, actor: ReturnType<typeof createActor>, controller: WorkflowController) {
+  const existing = activeRuns.get(runId);
+  if (existing) {
+    existing.controller.stop();
+    if (existing.timeout) clearTimeout(existing.timeout);
+  }
+  
+  controller.start();
+  activeRuns.set(runId, { actor, controller });
+
+  actor.subscribe((state) => {
+    if (['done', 'failed', 'cancelled'].includes(state.value as string)) {
+      const active = activeRuns.get(runId);
+      if (active && active.timeout) clearTimeout(active.timeout);
+
+      // BUG FIX: Maintain timeout reference correctly to avoid race condition where timeout removes newly registered runs
+      const timeout = setTimeout(() => {
+        if (activeRuns.has(runId)) {
+           activeRuns.delete(runId);
+           logger.debug(`[Memory] Cleared active run ${runId} from memory.`);
+        }
+      }, 5000);
+      
+      if (activeRuns.has(runId)) {
+          activeRuns.get(runId)!.timeout = timeout;
+      }
+    }
+  });
+}
 
 app.get('/api/runs', async (req, res) => {
   try {
@@ -67,7 +98,23 @@ app.get('/api/runs/:runId/diff', async (req, res) => {
   try {
     const run = await db.run.findUnique({ where: { id: runId } });
     if (!run) return res.status(404).json({ error: 'Run not found' });
-    const diff = getGitDiff(run.workspacePath);
+    
+    let diff = '';
+    try {
+       const { execFile } = await import('node:child_process');
+       const { promisify } = await import('node:util');
+       const execFileAsync = promisify(execFile);
+       
+       // BUG FIX: Diff against baseCommitHash if available instead of blindly using HEAD~1, 
+       // preventing fatal git errors on freshly initialized single-commit repositories.
+       const targetHash = (run as any).baseCommitHash || 'HEAD~1';
+       const { stdout } = await execFileAsync('git', ['diff', targetHash, 'HEAD'], { cwd: run.workspacePath });
+       diff = stdout;
+    } catch (gitErr: any) {
+       // Graceful fallback if git diff fails entirely
+       diff = '';
+    }
+    
     res.json({ diff });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -94,11 +141,7 @@ app.get('/api/runs/:runId/history/:stepId/files', async (req, res) => {
   }
 });
 
-// CRITICAL BUG FIX: Bypassing path-to-regexp string parser entirely.
-// Express 5 (path-to-regexp v8) introduced heavy breaking changes to string route parsing.
-// Using a native RegExp guarantees support across all versions without throwing PathError.
 app.get(/^\/api\/runs\/([^\/]+)\/history\/([^\/]+)\/files\/(.*)$/, async (req, res) => {
-  // Support both array-based index params (RegExp standard) and named capture groups if supported.
   const runId = req.params.runId || req.params[0];
   const stepId = req.params.stepId || req.params[1];
   const filepathRaw = req.params.filepath || req.params[2];
@@ -106,6 +149,18 @@ app.get(/^\/api\/runs\/([^\/]+)\/history\/([^\/]+)\/files\/(.*)$/, async (req, r
 
   if (!filepath) {
     return res.status(400).json({ error: 'Filepath is required' });
+  }
+
+  // BUG FIX: Prevent path traversal by sanitizing filepath requested from API
+  // Add robust checks for null bytes and normalized escapes.
+  const decodedFilepath = decodeURIComponent(filepath as string);
+  if (decodedFilepath.indexOf('\0') !== -1) {
+    return res.status(403).json({ error: 'Invalid filepath format' });
+  }
+
+  const normalized = path.normalize(decodedFilepath);
+  if (normalized.startsWith('..') || normalized.startsWith('/') || path.isAbsolute(normalized)) {
+    return res.status(403).json({ error: 'Invalid filepath format' });
   }
 
   if (!/^run-[a-z0-9-]+$/.test(runId)) {
@@ -118,7 +173,7 @@ app.get(/^\/api\/runs\/([^\/]+)\/history\/([^\/]+)\/files\/(.*)$/, async (req, r
   try {
     const run = await db.run.findUnique({ where: { id: runId } });
     if (!run) return res.status(404).json({ error: 'Run not found' });
-    const content = readWorkspaceFileAtStep(run.workspacePath, stepId, decodeURIComponent(filepath as string));
+    const content = readWorkspaceFileAtStep(run.workspacePath, stepId, normalized);
     res.json({ content });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -139,12 +194,12 @@ io.on('connection', (socket) => {
   });
 
   socket.on('ATTACH_RUN', async (data) => {
-    const { runId } = data;
-    if (!runId) return;
-    socket.join(runId);
-    logger.debug(`[Socket.IO] ${socket.id} attached to ${runId}`);
-
     try {
+      const { runId } = data;
+      if (!runId) return;
+      socket.join(runId);
+      logger.debug(`[Socket.IO] ${socket.id} attached to ${runId}`);
+
       const run = await db.run.findUnique({ where: { id: runId } });
       if (run) {
         socket.emit('FSM_STATE_CHANGED', { 
@@ -163,8 +218,9 @@ io.on('connection', (socket) => {
         const files = listWorkspaceFiles(run.workspacePath);
         socket.emit('WORKSPACE_SYNC', { runId, files });
       }
-    } catch (err) {
-      logger.error(`Failed to attach to run: ${err instanceof Error ? err.message : String(err)}`);
+    } catch (err: any) {
+      logger.error(`Failed to attach to run: ${err.message}`);
+      socket.emit('ERROR', { message: `Failed to attach to run: ${err.message}` });
     }
   });
 
@@ -174,17 +230,17 @@ io.on('connection', (socket) => {
   });
 
   socket.on('START_RUN', async (data) => {
-    const { prompt, projectName, gitRepo } = data;
-    if (!prompt || !projectName) {
-      socket.emit('ERROR', { message: 'Prompt and Project Name are required.' });
-      return;
-    }
-
-    const safeProjectName = projectName.replace(/[^a-zA-Z0-9-]/g, '-').toLowerCase();
-    const runId = `run-${safeProjectName}-${Date.now()}`;
-    
     try {
-      const workspacePath = createWorkspace(runId, gitRepo);
+      const { prompt, projectName, gitRepo } = data;
+      if (!prompt || !projectName) {
+        socket.emit('ERROR', { message: 'Prompt and Project Name are required.' });
+        return;
+      }
+
+      const safeProjectName = projectName.replace(/[^a-zA-Z0-9-]/g, '-').toLowerCase();
+      const runId = `run-${safeProjectName}-${Date.now()}`;
+      
+      const workspacePath = await createWorkspace(runId, gitRepo);
       await db.run.create({
         data: {
           id: runId,
@@ -217,20 +273,15 @@ io.on('connection', (socket) => {
         }
       });
 
-      const existing = activeRuns.get(runId);
-      if (existing) {
-        existing.controller.stop();
-      }
-
       const controller = new WorkflowController(actor, io, runId);
-      controller.start();
-      activeRuns.set(runId, { actor, controller });
+      registerActiveRun(runId, actor, controller);
 
       controller.send({ type: 'START_RUN', prompt, projectName, gitRepo, runId, workspacePath });
       socket.emit('WORKSPACE_CREATED', { runId, workspacePath });
       
     } catch (err: any) {
-      socket.emit('ERROR', { message: err.message });
+      logger.error(`[START_RUN] Error: ${err.message}`);
+      socket.emit('ERROR', { message: `Failed to start run: ${err.message}` });
     }
   });
 
@@ -243,10 +294,14 @@ io.on('connection', (socket) => {
   });
   
   socket.on('DELETE_RUN', async (data) => {
-    const { runId } = data;
-    if (!runId) return;
-
     try {
+      const { runId } = data;
+      // BUG FIX: Secure the endpoint against arbitrary runId injection and path traversal
+      if (!runId || !/^run-[a-z0-9-]+$/.test(runId)) {
+          socket.emit('ERROR', { message: 'Invalid runId format' });
+          return;
+      }
+
       logger.warn(`[DELETE] Deleting run ${runId}...`);
       
       const active = activeRuns.get(runId);
@@ -259,28 +314,42 @@ io.on('connection', (socket) => {
         await DockerSandboxManager.getInstance().killContainersForRun(runId);
       } catch { /* non-fatal */ }
 
-      await db.run.delete({
-        where: { id: runId }
-      });
+      // BUG FIX: Database record deleted BEFORE file system to avoid orphaned DB records if disk fails
+      try {
+        await db.run.delete({
+          where: { id: runId }
+        });
+      } catch (err: any) {
+        logger.warn(`[DELETE] Database deletion failed or already purged: ${err.message}`);
+      }
 
-      deleteWorkspace(runId);
+      try {
+        await deleteWorkspace(runId);
+      } catch (err: any) {
+        logger.warn(`[DELETE] Workspace deletion failed or already purged: ${err.message}`);
+      }
 
       io.to('dashboard').emit('RUN_DELETED', { runId });
       io.to(runId).emit('RUN_DELETED', { runId });
 
       logger.info(`[DELETE] Successfully deleted run ${runId}`);
     } catch (err: any) {
-      logger.error(`[DELETE] Failed to delete run ${runId}: ${err.message}`);
+      logger.error(`[DELETE] Failed to delete run entirely: ${err.message}`);
       socket.emit('ERROR', { message: `Failed to delete project: ${err.message}` });
     }
   });
 
   socket.on('GET_AUDIT_LOGS', async (data) => {
-    const { runId } = data;
-    if (!runId) return;
-    const auditLogger = new AuditLogger();
-    const history = await auditLogger.getHistory(runId);
-    socket.emit('AUDIT_LOG_HISTORY', { runId, history });
+    try {
+      const { runId } = data;
+      if (!runId) return;
+      const auditLogger = new AuditLogger();
+      const history = await auditLogger.getHistory(runId);
+      socket.emit('AUDIT_LOG_HISTORY', { runId, history });
+    } catch (err: any) {
+      logger.error(`[GET_AUDIT_LOGS] Error: ${err.message}`);
+      socket.emit('ERROR', { message: `Failed to fetch audit logs: ${err.message}` });
+    }
   });
 
   socket.on('USER_APPROVED', (data) => {
@@ -321,69 +390,62 @@ io.on('connection', (socket) => {
   });
 
   socket.on('RETRY_RUN', async (data) => {
-    const { runId, stepId } = data;
-    const run = await db.run.findUnique({ where: { id: runId } });
-    if (!run) return;
+    try {
+      const { runId, stepId } = data;
+      const run = await db.run.findUnique({ where: { id: runId } });
+      if (!run) return;
 
-    await db.run.update({
-      where: { id: runId },
-      data: { status: 'running', errorMessage: null }
-    });
+      await db.run.update({
+        where: { id: runId },
+        data: { status: 'running', errorMessage: null }
+      });
 
-    const snapshot = (run as any).lastSnapshot ? JSON.parse((run as any).lastSnapshot) : undefined;
-    
-    if (snapshot) {
-      if (snapshot.context) {
-        snapshot.context.txManager = await TransactionManager.rehydrate(null, run.workspacePath, run.id);
-      }
+      const snapshot = (run as any).lastSnapshot ? JSON.parse((run as any).lastSnapshot) : undefined;
       
-      // CRITICAL BUG FIX 1: Revive the actor. If the snapshot was saved in a final state 
-      // ('cancelled', 'failed'), XState marks it as 'done', meaning it will permanently 
-      // ignore the upcoming RETRY_RUN event.
-      snapshot.status = 'active';
+      if (snapshot) {
+        if (snapshot.context) {
+          snapshot.context.txManager = await TransactionManager.rehydrate(null, run.workspacePath, run.id);
+        }
+        
+        snapshot.status = 'active';
 
-      // CRITICAL BUG FIX 2: Prevent destructive loops. If we boot an actor with a 'cancelled' 
-      // state, the controller's on-boot subscription immediately runs `processState('cancelled')`
-      // which triggers an abortTransaction (wiping the workspace) and re-emits 'cancelled' 
-      // to the frontend before RETRY_RUN can process.
-      if (['cancelled', 'failed', 'done'].includes(snapshot.value)) {
-        snapshot.value = 'idle';
+        if (['cancelled', 'failed', 'done'].includes(snapshot.value)) {
+          snapshot.value = 'idle';
+          snapshot.historyValue = {}; 
+        }
       }
-    }
 
-    const actor = createActor(agentMachine, { 
-      snapshot,
-      input: {
-        prompt: run.originalPrompt,
-        projectName: run.projectName,
-        gitRepo: run.gitRepo ?? undefined,
-        runId: run.id,
-        workspacePath: run.workspacePath
+      const actor = createActor(agentMachine, { 
+        snapshot,
+        input: {
+          prompt: run.originalPrompt,
+          projectName: run.projectName,
+          gitRepo: run.gitRepo ?? undefined,
+          runId: run.id,
+          workspacePath: run.workspacePath
+        }
+      });
+      
+      const controller = new WorkflowController(actor, io, runId);
+      registerActiveRun(runId, actor, controller);
+      socket.join(runId);
+
+      if (!snapshot) {
+        const startEvent: any = { 
+          type: 'START_RUN', 
+          prompt: run.originalPrompt, 
+          projectName: run.projectName, 
+          runId: run.id, 
+          workspacePath: run.workspacePath 
+        };
+        if (run.gitRepo) startEvent.gitRepo = run.gitRepo;
+        controller.send(startEvent);
+      } else {
+        controller.send({ type: 'RETRY_RUN', stepId });
       }
-    });
-    
-    const existing = activeRuns.get(runId);
-    if (existing) {
-      existing.controller.stop();
-    }
-
-    const controller = new WorkflowController(actor, io, runId);
-    controller.start();
-    activeRuns.set(runId, { actor, controller });
-    socket.join(runId);
-
-    if (!snapshot) {
-      const startEvent: any = { 
-        type: 'START_RUN', 
-        prompt: run.originalPrompt, 
-        projectName: run.projectName, 
-        runId: run.id, 
-        workspacePath: run.workspacePath 
-      };
-      if (run.gitRepo) startEvent.gitRepo = run.gitRepo;
-      controller.send(startEvent);
-    } else {
-      controller.send({ type: 'RETRY_RUN', stepId });
+    } catch (err: any) {
+      logger.error(`[RETRY_RUN] Error: ${err.message}`);
+      socket.emit('ERROR', { message: `Failed to retry run: ${err.message}` });
     }
   });
 
@@ -418,14 +480,8 @@ async function resumeActiveRuns() {
         }
       });
 
-      const existing = activeRuns.get(run.id);
-      if (existing) {
-        existing.controller.stop();
-      }
-
       const controller = new WorkflowController(actor, io, run.id);
-      controller.start();
-      activeRuns.set(run.id, { actor, controller });
+      registerActiveRun(run.id, actor, controller);
 
       if (!snapshot) {
         const startEvent: any = { 
@@ -437,6 +493,11 @@ async function resumeActiveRuns() {
         };
         if (run.gitRepo) startEvent.gitRepo = run.gitRepo;
         controller.send(startEvent);
+      } else {
+        // BUG FIX: If restoring an active snapshot, manually kickstart the workflow 
+        // because the native XState subscription won't trigger standard state actions
+        // if no event causes an immediate change in state.
+        controller.forceProcessCurrentState();
       }
     }
   } catch (err: any) {
@@ -453,7 +514,7 @@ httpServer.listen(PORT, async () => {
     const allRuns = await db.run.findMany({ select: { id: true } });
     const allRunIds = allRuns.map((r: { id: string }) => r.id);
     
-    cleanupOrphanedWorkspaces(allRunIds);
+    await cleanupOrphanedWorkspaces(allRunIds);
     
   } catch (err: any) {
     logger.warn(`[Startup] Resource cleanup failed: ${err.message}`);

@@ -51,7 +51,7 @@ describe('REST Security - Path Traversal (Integration)', () => {
 
     beforeAll(async () => {
         runId = 'run-test-security-' + Date.now();
-        workspacePath = createWorkspace(runId);
+        workspacePath = await createWorkspace(runId);
         
         // Setup git repo
         execSync('git init', { cwd: workspacePath });
@@ -86,7 +86,7 @@ describe('REST Security - Path Traversal (Integration)', () => {
         try {
             await db.run.delete({ where: { id: runId } });
         } catch {}
-        deleteWorkspace(runId);
+        await deleteWorkspace(runId);
     });
     
     it('readWorkspaceFileAtStep should block traversal escaping git tree', () => {

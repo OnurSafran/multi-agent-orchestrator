@@ -2,72 +2,87 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { AuditLogger } from '@/core/audit.js';
 import { db } from '@/core/db.js';
 
-// db is mocked in setup.ts
+// Mock db
+vi.mock('@/core/db.js', () => ({
+  db: {
+    auditLog: {
+      create: vi.fn(),
+      findMany: vi.fn(),
+      findFirst: vi.fn(),
+      deleteMany: vi.fn()
+    }
+  }
+}));
 
 describe('AuditLogger', () => {
   let logger: AuditLogger;
-  const runId = 'run-123';
 
   beforeEach(() => {
     vi.clearAllMocks();
     logger = new AuditLogger();
   });
 
-  it('should log an entry', async () => {
-    const entry = {
-      stepId: 'step-1',
-      runId,
-      timestamp: Date.now(),
-      agentRole: 'PM',
-      actionSummary: 'Did something',
-      artifactsModified: ['a.js'],
-      userAction: 'APPROVED' as const,
-    };
-
-    await logger.log(entry);
-    expect(db.auditLog.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
+  describe('log', () => {
+    it('should create an audit log entry in the database', async () => {
+      const entry = {
+        runId: 'run-1',
         stepId: 'step-1',
-        agentRole: 'PM',
-        actionSummary: 'Did something',
-      }),
+        agentRole: 'pm',
+        actionSummary: 'summary',
+        artifactsModified: ['file1.js'],
+        timestamp: Date.now(),
+        userAction: 'APPROVED' as const
+      };
+
+      await logger.log(entry);
+
+      expect(db.auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({
+          runId: 'run-1',
+          stepId: 'step-1',
+          userAction: 'APPROVED'
+        })
+      }));
     });
   });
 
-  it('should retrieve history for a run', async () => {
-    const mockDbLogs = [
-      { stepId: '1', runId, timestamp: new Date(), agentRole: 'PM', actionSummary: 'S1', artifactsModified: [] },
-      { stepId: '2', runId, timestamp: new Date(), agentRole: 'ARCH', actionSummary: 'S2', artifactsModified: [] },
-    ];
-    vi.mocked(db.auditLog.findMany).mockResolvedValue(mockDbLogs as any);
+  describe('getHistory', () => {
+    it('should return all logs if no runId is provided', async () => {
+      (db.auditLog.findMany as any).mockResolvedValue([
+        { stepId: '1', runId: 'r1', timestamp: new Date(), agentRole: 'pm', actionSummary: 's', artifactsModified: [] }
+      ]);
 
-    const history = await logger.getHistory(runId);
-    expect(history).toHaveLength(2);
-    expect(history[0]?.agentRole).toBe('PM');
-    expect(history[1]?.agentRole).toBe('ARCH');
+      const logs = await logger.getHistory();
+      expect(logs).toHaveLength(1);
+      expect(db.auditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: {} }));
+    });
+
+    it('should filter by runId if provided', async () => {
+        await logger.getHistory('run-1');
+        expect(db.auditLog.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { runId: 'run-1' } }));
+    });
   });
 
   describe('truncateAfter', () => {
-    it('should delete logs after a specific step', async () => {
-      const stepId = 'step-target';
-      const targetTimestamp = new Date('2024-01-01');
-      
-      vi.mocked(db.auditLog.findFirst).mockResolvedValue({ stepId, timestamp: targetTimestamp } as any);
+    it('should delete many logs after the specified step', async () => {
+        const stepTime = new Date('2024-01-01');
+        (db.auditLog.findFirst as any).mockResolvedValue({ id: 1, timestamp: stepTime });
 
-      await logger.truncateAfter(runId, stepId);
+        await logger.truncateAfter('run-1', 'step-1');
 
-      expect(db.auditLog.deleteMany).toHaveBeenCalledWith({
-        where: {
-          runId,
-          timestamp: { gt: targetTimestamp },
-        },
-      });
+        expect(db.auditLog.deleteMany).toHaveBeenCalledWith(expect.objectContaining({
+            where: {
+                runId: 'run-1',
+                timestamp: { gte: stepTime },
+                stepId: { not: 'step-1' }
+            }
+        }));
     });
 
-    it('should do nothing if step is not found', async () => {
-      vi.mocked(db.auditLog.findFirst).mockResolvedValue(null as any);
-      await logger.truncateAfter(runId, 'ghost');
-      expect(db.auditLog.deleteMany).not.toHaveBeenCalled();
+    it('should return early if step not found', async () => {
+        (db.auditLog.findFirst as any).mockResolvedValue(null);
+        await logger.truncateAfter('run-1', 'step-1');
+        expect(db.auditLog.deleteMany).not.toHaveBeenCalled();
     });
   });
 });

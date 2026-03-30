@@ -29,7 +29,10 @@ export const BuilderOutputSchema = z.object({
     content: z.string().describe("The full exact content to write to this file (not a diff, the full file)"),
   })),
   entrypointCmd: z.string().nullable().describe("The command to run to test/execute the code. Important: Set to null for static web projects (index.html) or if no server-side entry point exists. Use the actual filename provided in the 'files' array."),
-  installCmd: z.string().nullable().describe("Specific dependencies to install BEFORE running the entrypointCmd. Set to null if no additional dependencies are needed. No shell chaining allowed.")
+  installCmd: z.string().nullable()
+    // BUG FIX: Strictly enforce "No shell chaining allowed" securely using Zod refinement
+    .refine(val => !val || !/[;&|]/.test(val), { message: "Shell chaining operators (;, &, |) are not allowed." })
+    .describe("Specific dependencies to install BEFORE running the entrypointCmd. Set to null if no additional dependencies are needed. No shell chaining allowed.")
 });
 
 export type BuilderOutput = z.infer<typeof BuilderOutputSchema>;

@@ -12,10 +12,25 @@ export type AuditLogEntry = {
 
 export type HitlRequest = {
   type: string;
-  stories?: any[];
-  architectOutput?: any;
+  stories?: Array<{ title: string; description: string }>;
+  conflict_resolutions?: string[];
+  architectOutput?: {
+    techStack?: string[];
+    schemaSuggestions?: string;
+    instructions?: Array<{ file: string; description: string }>;
+    conflict_detected?: boolean;
+  };
   message?: string;
 };
+
+interface FsmStateChangedData {
+  state: string;
+  context: {
+    id?: string;
+    workspacePath?: string;
+    [key: string]: unknown;
+  };
+}
 
 const DEFAULT_SOCKET_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
 
@@ -27,6 +42,7 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [hitlRequest, setHitlRequest] = useState<HitlRequest | null>(null);
   const [workspaceFiles, setWorkspaceFiles] = useState<{ filepath: string, content: string }[]>([]);
+  const [workspacePath, setWorkspacePath] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -44,17 +60,26 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
       setError(null);
     });
 
-    newSocket.on('FSM_STATE_CHANGED', (data: { state: string; context: any }) => {
+    newSocket.on('FSM_STATE_CHANGED', (data: FsmStateChangedData) => {
       if (data.context?.id) setRunId(data.context.id);
+      if (data.context?.workspacePath) setWorkspacePath(data.context.workspacePath as string);
+      
       setRunState(data.state);
-      setError(null); // Clear error on state change (might be resuming)
+      setError(null); 
       if (!data.state.includes('awaiting_')) {
         setHitlRequest(null);
       }
     });
 
     newSocket.on('AUDIT_LOG_ENTRY', (entry: AuditLogEntry) => {
-      setAuditLogs(prev => [...prev, entry]);
+      setAuditLogs(prev => {
+        if (prev.some(log => log.stepId === entry.stepId)) return prev;
+        return [...prev, entry];
+      });
+
+      if (entry.artifactsModified && entry.artifactsModified.length > 0) {
+        newSocket.emit('ATTACH_RUN', { runId: entry.runId });
+      }
     });
 
     newSocket.on('AUDIT_LOG_HISTORY', (data: { runId: string; history: AuditLogEntry[] }) => {
@@ -73,6 +98,10 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
     newSocket.on('WORKSPACE_SYNC', (data: { runId: string, files: { filepath: string, content: string }[] }) => {
       setWorkspaceFiles(data.files);
     });
+    
+    newSocket.on('WORKSPACE_CREATED', (data: { runId: string; workspacePath: string }) => {
+      setWorkspacePath(data.workspacePath);
+    });
 
     return () => {
       newSocket.close();
@@ -81,9 +110,13 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
 
   const startRun = useCallback((config: { prompt: string; projectName: string; gitRepo?: string }) => {
     if (socket && connected) {
+      setRunId(null); 
+      setRunState('starting'); 
       setAuditLogs([]);
       setHitlRequest(null);
       setError(null);
+      setWorkspaceFiles([]);
+      setWorkspacePath('');
       socket.emit('START_RUN', config);
     }
   }, [socket, connected]);
@@ -102,6 +135,9 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
       setAuditLogs([]);
       setRunState('idle');
       setHitlRequest(null);
+      setWorkspaceFiles([]);
+      setWorkspacePath('');
+      setError(null);
     }
   }, [socket, connected]);
 
@@ -111,7 +147,7 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
     }
   }, [socket, connected]);
 
-  const respondToHitl = useCallback((action: 'APPROVE' | 'REJECT' | 'REVISE' | 'INTERVENTION', data?: any) => {
+  const respondToHitl = useCallback((action: 'APPROVE' | 'REJECT' | 'REVISE' | 'INTERVENTION', data?: Record<string, string | number>) => {
     if (!socket || !connected || !runId) return;
     
     const payload = { ...data, runId };
@@ -141,18 +177,27 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
     }
   }, [socket, connected]);
 
-  const deleteRun = useCallback((id: string) => {
-    if (socket && connected) {
-      socket.emit('DELETE_RUN', { runId: id });
-    }
-  }, [socket, connected]);
-
   const reset = useCallback(() => {
+    if (socket && connected && runId) {
+      socket.emit('DETACH_RUN', { runId });
+    }
     setAuditLogs([]);
     setHitlRequest(null);
     setRunState('idle');
     setRunId(null);
-  }, []);
+    setWorkspaceFiles([]);
+    setWorkspacePath('');
+    setError(null);
+  }, [socket, connected, runId]);
+
+  const deleteRun = useCallback((id: string) => {
+    if (socket && connected) {
+      socket.emit('DELETE_RUN', { runId: id });
+      if (id === runId) {
+        reset();
+      }
+    }
+  }, [socket, connected, runId, reset]);
 
   return {
     socket,
@@ -171,6 +216,7 @@ export function useRunState(url: string = DEFAULT_SOCKET_URL) {
     deleteRun,
     reset,
     workspaceFiles,
+    workspacePath,
     error
   };
 }

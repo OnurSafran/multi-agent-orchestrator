@@ -1,8 +1,12 @@
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type { PmOutput, ArchitectOutput } from './schemas.js';
 import { logger } from './logger.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface RunContext {
   id: string;
@@ -17,81 +21,90 @@ export interface RunContext {
   activeAttemptId: string;
   maxIterations: number;
   workspacePath: string;
-  // Phase 1: Segmented History Logging
   userRevisions: {
     pm: string[];
     architect: string[];
     fixer: string[];
   };
   systemLogs: {
-    reviewer: any[]; // Stores ReviewFaultSchema items
-    cicd: any[]; // Stores CiCdResultSchema items
+    reviewer: any[]; 
+    cicd: any[]; 
   };
   executionLogs: string[];
   lastBuildCmds?: { entrypointCmd?: string; installCmd?: string; files: string[] };
   testsAuthored?: boolean;
   lastStep?: string;
   memory: Record<string, any>;
-  txManager?: any; // Cast dynamically
+  txManager?: any; 
 }
 
-export function createWorkspace(runId: string, gitRepo?: string): string {
+export async function createWorkspace(runId: string, gitRepo?: string): Promise<string> {
   const wsPath = path.join(process.cwd(), 'workspaces', runId);
-  if (!fs.existsSync(wsPath)) {
-    fs.mkdirSync(wsPath, { recursive: true });
+  if (!existsSync(wsPath)) {
+    // BUG FIX: Migrated from sync blocking to Promises
+    await fs.mkdir(wsPath, { recursive: true });
   }
   const branchName = `agent-feature/${runId}`;
+  
   if (gitRepo) {
+    // BUG FIX: Basic security validation to prevent flag injection on the command line
+    if (gitRepo.startsWith('-')) throw new Error("Invalid git repo URL format");
+
     logger.info(`Cloning repository ${gitRepo} into ${wsPath}...`);
     try {
-      execSync(`git clone ${gitRepo} .`, { cwd: wsPath, stdio: 'pipe' });
-      execSync(`git config user.email "agent@orchestrator.local"`, { cwd: wsPath, stdio: 'pipe' });
-      execSync(`git config user.name "Orchestrator Agent"`, { cwd: wsPath, stdio: 'pipe' });
-      execSync(`git checkout -b ${branchName}`, { cwd: wsPath, stdio: 'pipe' });
+      // BUG FIX: Migrated to execFile to eradicate Command Injection vulnerabilities and increased maxBuffer
+      await execFileAsync('git', ['clone', gitRepo, '.'], { cwd: wsPath, maxBuffer: 10 * 1024 * 1024 });
+      await execFileAsync('git', ['config', 'user.email', 'agent@orchestrator.local'], { cwd: wsPath });
+      await execFileAsync('git', ['config', 'user.name', 'Orchestrator Agent'], { cwd: wsPath });
+      await execFileAsync('git', ['checkout', '-b', branchName], { cwd: wsPath });
     } catch (err: any) {
       logger.error(`Failed to clone or branch ${gitRepo}. Error: ${err.message}`);
-      fs.rmSync(wsPath, { recursive: true, force: true });
+      await fs.rm(wsPath, { recursive: true, force: true });
       throw new Error(`Git clone failed: ${err.message}`);
     }
   } else {
     logger.info(`Initializing fresh git repository in ${wsPath}...`);
-    initializeFreshRepo(wsPath, branchName);
+    await initializeFreshRepo(wsPath, branchName);
   }
   return wsPath;
 }
 
-function initializeFreshRepo(wsPath: string, branchName: string) {
-  execSync(`git init`, { cwd: wsPath, stdio: 'pipe' });
-  execSync(`git config user.email "agent@orchestrator.local"`, { cwd: wsPath, stdio: 'pipe' });
-  execSync(`git config user.name "Orchestrator Agent"`, { cwd: wsPath, stdio: 'pipe' });
-  execSync(`git commit --allow-empty -m "Initial commit"`, { cwd: wsPath, stdio: 'pipe' });
-  execSync(`git checkout -b ${branchName}`, { cwd: wsPath, stdio: 'pipe' });
+async function initializeFreshRepo(wsPath: string, branchName: string): Promise<void> {
+  await execFileAsync('git', ['init'], { cwd: wsPath });
+  await execFileAsync('git', ['config', 'user.email', 'agent@orchestrator.local'], { cwd: wsPath });
+  await execFileAsync('git', ['config', 'user.name', 'Orchestrator Agent'], { cwd: wsPath });
+  await execFileAsync('git', ['commit', '--allow-empty', '-m', 'Initial commit'], { cwd: wsPath });
+  await execFileAsync('git', ['checkout', '-b', branchName], { cwd: wsPath });
 }
 
-export function deleteWorkspace(runId: string): void {
+export async function deleteWorkspace(runId: string): Promise<void> {
   const wsPath = path.join(process.cwd(), 'workspaces', runId);
-  if (fs.existsSync(wsPath)) {
+  if (existsSync(wsPath)) {
     logger.info(`Deleting workspace ${wsPath}...`);
-    fs.rmSync(wsPath, { recursive: true, force: true });
+    await fs.rm(wsPath, { recursive: true, force: true });
   }
 }
 
-export function cleanupOrphanedWorkspaces(knownRunIds: string[]): void {
+export async function cleanupOrphanedWorkspaces(knownRunIds: string[]): Promise<void> {
   const workspacesRoot = path.join(process.cwd(), 'workspaces');
-  if (!fs.existsSync(workspacesRoot)) return;
+  if (!existsSync(workspacesRoot)) return;
   try {
-    const entries = fs.readdirSync(workspacesRoot, { withFileTypes: true });
+    const entries = await fs.readdir(workspacesRoot, { withFileTypes: true });
     const now = Date.now();
     const GRACE_PERIOD_MS = 5 * 60 * 1000;
+    
     for (const entry of entries) {
+      // BUG FIX: Ensures the system doesn't accidentally wipe generic directories (like .git or user backups)
+      if (!entry.name.startsWith('run-')) continue;
+      
       const fullPath = path.join(workspacesRoot, entry.name);
-      const stat = fs.statSync(fullPath);
+      const stat = await fs.stat(fullPath);
       const isOrphaned = !knownRunIds.includes(entry.name);
       const isOldEnough = (now - stat.mtimeMs) > GRACE_PERIOD_MS;
 
       if (entry.isDirectory() && isOrphaned && isOldEnough) {
         logger.info(`[Memory] Deleting orphaned workspace: ${entry.name}`);
-        fs.rmSync(fullPath, { recursive: true, force: true });
+        await fs.rm(fullPath, { recursive: true, force: true });
       }
     }
   } catch (err: any) {
@@ -99,6 +112,7 @@ export function cleanupOrphanedWorkspaces(knownRunIds: string[]): void {
   }
 }
 
-export function getLatestCommitHash(wsPath: string): string {
-  return execSync(`git rev-parse HEAD`, { cwd: wsPath }).toString().trim();
+export async function getLatestCommitHash(wsPath: string): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: wsPath });
+  return stdout.trim();
 }

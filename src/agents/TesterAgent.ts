@@ -34,12 +34,26 @@ export class TesterAgent extends BaseAgent {
 
     // IMPROVEMENT 1: Aggressive Context Pruning
     // Filter out configs, css, html, and standard entrypoints to drastically reduce prompt size & processing time
-    const codeFilesOnly = Array.from(allTargetFiles).filter(f => {
+    let codeFilesOnly = Array.from(allTargetFiles).filter(f => {
       const isCode = /\.(js|ts|jsx|tsx|py|go|java|rb)$/i.test(f);
       const isNotConfig = !f.endsWith('.json') && !f.includes('config');
-      const isNotBoilerplate = !f.endsWith('index.js') && !f.endsWith('index.ts') && !f.endsWith('App.js');
-      return isCode && isNotConfig && isNotBoilerplate;
+      return isCode && isNotConfig;
     });
+
+    const nonBoilerplate = codeFilesOnly.filter(f => 
+      !f.endsWith('index.js') && !f.endsWith('index.ts') && !f.endsWith('App.js') && !f.endsWith('App.tsx') && !f.endsWith('main.ts') && !f.endsWith('main.js')
+    );
+    
+    // BUG FIX: Prevent an empty context crash. If the developer strictly only modified an entrypoint 
+    // file (e.g., App.js in a single-file React component), fallback and enforce testing of that file.
+    if (nonBoilerplate.length > 0) {
+      codeFilesOnly = nonBoilerplate;
+    }
+    
+    // Fallback if no specific code extensions were recognized (e.g. they only modified HTML files)
+    if (codeFilesOnly.length === 0) {
+      codeFilesOnly = Array.from(allTargetFiles);
+    }
 
     // IMPROVEMENT 2: Scope Limitation
     // Take only the top 2-3 logic files to keep the LLM fast and laser-focused

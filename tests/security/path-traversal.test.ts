@@ -11,7 +11,7 @@ describe('Security: Path Traversal in Git-based file reading', () => {
 
     beforeAll(async () => {
         runId = 'run-sec-path-' + Date.now();
-        workspacePath = createWorkspace(runId);
+        workspacePath = await createWorkspace(runId);
         
         // Setup git repo
         execSync('git init', { cwd: workspacePath });
@@ -31,7 +31,7 @@ describe('Security: Path Traversal in Git-based file reading', () => {
     });
 
     afterAll(async () => {
-        deleteWorkspace(runId);
+        await deleteWorkspace(runId);
         // Cleanup tmp secret dir
         const dirs = fs.readdirSync(process.cwd()).filter(d => d.startsWith('tmp-secret-'));
         dirs.forEach(d => fs.rmSync(path.join(process.cwd(), d), { recursive: true, force: true }));

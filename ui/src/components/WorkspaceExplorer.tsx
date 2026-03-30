@@ -17,10 +17,15 @@ interface TreeNode {
 
 interface WorkspaceExplorerProps {
   socket: Socket | null;
+  runId?: string;
+  workspacePath?: string;
   initialFiles?: { filepath: string, content: string }[];
   isTimeTravel?: boolean;
+  timeTravelStep?: string | null;
   timeTravelFiles?: { filepath: string, content: string }[];
 }
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
 
 function buildTree(files: FileNode[]): TreeNode {
   const root: TreeNode = { name: '', fullPath: '', isDir: true, children: new Map() };
@@ -94,52 +99,33 @@ const TreeEntry: React.FC<{ node: TreeNode; depth: number; onSelect: (node: Tree
   );
 };
 
-export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({ socket, initialFiles = [], isTimeTravel = false, timeTravelFiles = [] }) => {
+export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({ socket, runId, workspacePath, initialFiles = [], isTimeTravel = false, timeTravelStep = null, timeTravelFiles = [] }) => {
   const [files, setFiles] = useState<FileNode[]>([]);
-  const [workspace, setWorkspace] = useState<string>('');
   const [selectedFile, setSelectedFile] = useState<TreeNode | null>(null);
+  const [dynamicContent, setDynamicContent] = useState<string>('');
+  const [isLoadingContent, setIsLoadingContent] = useState(false);
 
   useEffect(() => {
-    if (initialFiles.length > 0) {
-      setFiles(initialFiles);
-    }
+    setFiles(initialFiles || []);
   }, [initialFiles]);
 
   useEffect(() => {
     if (!socket) return;
-
-    const handleFileWritten = (data: { filepath: string, content: string }) => {
-      setFiles(prev => {
-        const exists = prev.find(f => f.filepath === data.filepath);
-        if (exists) {
-          return prev.map(f => f.filepath === data.filepath ? data : f);
-        }
-        return [...prev, data].sort((a, b) => a.filepath.localeCompare(b.filepath));
-      });
-    };
-
-    const handleWorkspaceCreated = (data: { workspacePath: string }) => {
-      setWorkspace(data.workspacePath);
-      setFiles([]);
-      setSelectedFile(null);
-    };
-
     const handleDisconnect = () => {
       setFiles([]);
-      setWorkspace('');
       setSelectedFile(null);
     };
-
-    socket.on('FILE_WRITTEN', handleFileWritten);
-    socket.on('WORKSPACE_CREATED', handleWorkspaceCreated);
     socket.on('disconnect', handleDisconnect);
 
     return () => {
-      socket.off('FILE_WRITTEN', handleFileWritten);
-      socket.off('WORKSPACE_CREATED', handleWorkspaceCreated);
       socket.off('disconnect', handleDisconnect);
     };
   }, [socket]);
+
+  useEffect(() => {
+    setSelectedFile(null);
+    setDynamicContent('');
+  }, [isTimeTravel]);
 
   const activeFiles = isTimeTravel ? timeTravelFiles : files;
   const tree = React.useMemo(() => buildTree(activeFiles), [activeFiles]);
@@ -148,6 +134,29 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({ socket, in
     setSelectedFile(node);
   };
 
+  useEffect(() => {
+    if (!selectedFile) {
+      setDynamicContent('');
+      return;
+    }
+
+    const fileInActive = activeFiles.find(f => f.filepath === selectedFile.fullPath);
+
+    if (isTimeTravel && timeTravelStep && runId) {
+      setIsLoadingContent(true);
+      fetch(`${API_URL}/api/runs/${runId}/history/${timeTravelStep}/files/${encodeURIComponent(selectedFile.fullPath)}`)
+        .then(async res => {
+          if (!res.ok) throw new Error(`Server returned ${res.status}: File unreadable or missing`);
+          return res.json();
+        })
+        .then(data => setDynamicContent(data.content || ''))
+        .catch((err) => setDynamicContent(`[Fetch Error]: ${err.message}`))
+        .finally(() => setIsLoadingContent(false));
+    } else {
+      setDynamicContent(fileInActive ? fileInActive.content : 'File no longer exists in current workspace.');
+    }
+  }, [selectedFile, isTimeTravel, timeTravelStep, runId, activeFiles]);
+
   return (
     <aside className="w-60 shrink-0 flex flex-col bg-dark-900 border-r border-dark-700/50 relative z-0">
       <div className="px-3 py-2.5 border-b border-dark-700/50 text-[10px] font-bold text-dark-400 uppercase tracking-widest flex items-center justify-between">
@@ -155,9 +164,9 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({ socket, in
         <FolderClosed size={12} className="text-dark-500" />
       </div>
       
-      {workspace && (
-        <div className="px-3 py-1.5 text-[9px] text-dark-500 font-mono truncate border-b border-dark-700/30 bg-dark-950/50">
-          {workspace.split('/').pop()}
+      {workspacePath && (
+        <div className="px-3 py-1.5 text-[9px] text-dark-500 font-mono truncate border-b border-dark-700/30 bg-dark-950/50" title={workspacePath}>
+          {workspacePath.split('/').pop()}
         </div>
       )}
       
@@ -182,7 +191,6 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({ socket, in
         )}
       </div>
 
-      {/* File Preview Popover */}
       {selectedFile && !selectedFile.isDir && (
         <div className="absolute bottom-0 left-full ml-1 w-[28rem] h-96 bg-dark-850 border border-dark-700/50 rounded-xl shadow-2xl z-50 flex flex-col overflow-hidden animate-float-in">
           <div className="px-4 py-2 bg-dark-900 border-b border-dark-700/50 flex justify-between items-center">
@@ -192,8 +200,8 @@ export const WorkspaceExplorer: React.FC<WorkspaceExplorerProps> = ({ socket, in
              </button>
           </div>
           <div className="flex-1 p-4 overflow-y-auto bg-dark-950">
-            <pre className="text-[11px] font-mono text-gray-300 whitespace-pre-wrap leading-relaxed">
-              {selectedFile.content}
+            <pre className={`text-[11px] font-mono whitespace-pre-wrap leading-relaxed ${isLoadingContent ? 'text-dark-400 animate-pulse' : 'text-gray-300'}`}>
+              {isLoadingContent ? 'Loading file content...' : dynamicContent}
             </pre>
           </div>
         </div>

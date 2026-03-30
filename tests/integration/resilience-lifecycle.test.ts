@@ -8,44 +8,44 @@ import { execFileSync } from 'node:child_process';
 vi.mock('node:child_process', () => ({
   execFileSync: vi.fn(),
   spawn: vi.fn(),
-  execSync: vi.fn()
+  execSync: vi.fn(),
+  execFile: vi.fn((_file, _args, options, callback) => {
+    const cb = typeof options === 'function' ? options : callback;
+    if (cb) cb(null, { stdout: '' }, '');
+    return {} as any;
+  }),
 }));
 
-vi.mock('../../src/core/db.js', () => ({
-  db: {
-    run: {
-      findMany: vi.fn(),
-      findUnique: vi.fn()
-    }
-  }
+const { mockExistsSyncLife, mockRmMemory, mockReaddirMemory, mockStatMemory } = vi.hoisted(() => ({
+  mockExistsSyncLife: vi.fn(),
+  mockRmMemory: vi.fn().mockResolvedValue(undefined),
+  mockReaddirMemory: vi.fn(),
+  mockStatMemory: vi.fn(),
 }));
 
 // Mock node:fs thoroughly
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  const mockReaddirSync = vi.fn();
-  const mockRmSync = vi.fn();
-  const mockExistsSync = vi.fn();
-  const mockMkdirSync = vi.fn();
-  const mockStatSync = vi.fn();
-  
   return {
     ...actual,
-    readdirSync: mockReaddirSync,
-    rmSync: mockRmSync,
-    existsSync: mockExistsSync,
-    mkdirSync: mockMkdirSync,
-    statSync: mockStatSync,
+    existsSync: mockExistsSyncLife,
     default: {
       ...actual,
-      readdirSync: mockReaddirSync,
-      rmSync: mockRmSync,
-      existsSync: mockExistsSync,
-      mkdirSync: mockMkdirSync,
-      statSync: mockStatSync,
+      existsSync: mockExistsSyncLife,
     }
   };
 });
+
+vi.mock('node:fs/promises', () => ({
+  default: {
+    readdir: mockReaddirMemory,
+    stat: mockStatMemory,
+    rm: mockRmMemory,
+  },
+  readdir: mockReaddirMemory,
+  stat: mockStatMemory,
+  rm: mockRmMemory,
+}));
 
 describe('Resilience & Lifecycle Cleanup', () => {
 
@@ -74,29 +74,30 @@ describe('Resilience & Lifecycle Cleanup', () => {
     expect(execFileSync).toHaveBeenCalledWith('docker', ['rm', 'orchestrator-run2'], expect.anything());
   });
 
-  it('cleanupOrphanedWorkspaces should delete directories not present in knownRunIds', () => {
-    const knownId = 'test-run-active';
-    const orphanId = 'test-run-orphan';
+  it('cleanupOrphanedWorkspaces should delete directories not present in knownRunIds', async () => {
+    const knownId = 'run-active';
+    const orphanId = 'run-orphan';
     
-    vi.mocked(fs.existsSync).mockReturnValue(true);
-    vi.mocked(fs.readdirSync).mockReturnValue([
+    vi.mocked(mockExistsSyncLife).mockReturnValue(true);
+    const fsPromises = await import('node:fs/promises');
+    vi.mocked(fsPromises.default.readdir).mockResolvedValue([
         { name: knownId, isDirectory: () => true },
         { name: orphanId, isDirectory: () => true }
     ] as any);
-    vi.mocked(fs.statSync).mockReturnValue({
+    vi.mocked(fsPromises.default.stat).mockResolvedValue({
         mtimeMs: Date.now() - 10 * 60 * 1000 // 10 minutes ago
     } as any);
 
-    cleanupOrphanedWorkspaces([knownId]);
+    await cleanupOrphanedWorkspaces([knownId]);
 
-    expect(fs.rmSync).toHaveBeenCalledWith(expect.stringContaining(orphanId), expect.anything());
-    expect(fs.rmSync).not.toHaveBeenCalledWith(expect.stringContaining(knownId), expect.anything());
+    expect(fsPromises.default.rm).toHaveBeenCalledWith(expect.stringContaining(orphanId), expect.anything());
+    expect(fsPromises.default.rm).not.toHaveBeenCalledWith(expect.stringContaining(knownId), expect.anything());
   });
 
-  it('cleanupOrphanedWorkspaces should handle missing workspaces directory gracefully', () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
+  it('cleanupOrphanedWorkspaces should handle missing workspaces directory gracefully', async () => {
+      vi.mocked(mockExistsSyncLife).mockReturnValue(false);
       // No crash should occur
-      cleanupOrphanedWorkspaces(['any']);
+      await cleanupOrphanedWorkspaces(['any']);
   });
 
   describe('State Sync & Replay (Jitter)', () => {

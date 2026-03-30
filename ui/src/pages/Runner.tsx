@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { RotateCcw, XCircle, ArrowLeft } from 'lucide-react';
-import { ControlHeader } from '../components/ControlHeader.js';
-import { ActionView } from '../components/ActionView.js';
-import { WorkspaceExplorer } from '../components/WorkspaceExplorer.js';
-import { SandboxTerminal } from '../components/SandboxTerminal.js';
-import { DiffViewer } from '../components/DiffViewer.js';
-import { TimeTravelDebugger } from '../components/TimeTravelDebugger.js';
-import { useRunState } from '../hooks/useRunState.js';
+import { ControlHeader } from '../components/ControlHeader';
+import { ActionView } from '../components/ActionView';
+import { WorkspaceExplorer } from '../components/WorkspaceExplorer';
+import { SandboxTerminal } from '../components/SandboxTerminal';
+import { DiffViewer } from '../components/DiffViewer';
+import { TimeTravelDebugger } from '../components/TimeTravelDebugger';
+import { useRunState } from '../hooks/useRunState';
 
 export function Runner() {
   const { id } = useParams<{ id: string }>();
@@ -20,6 +20,7 @@ export function Runner() {
     setTimeTravelStep(stepId);
     setTimeTravelFiles(files || null);
   };
+  
   const {
     socket,
     connected,
@@ -36,6 +37,7 @@ export function Runner() {
     cancelRun,
     reset,
     workspaceFiles,
+    workspacePath,
     error
   } = useRunState();
 
@@ -45,6 +47,12 @@ export function Runner() {
     }
   }, [id, connected, socket, attachRun]);
 
+  useEffect(() => {
+    if (runId && runId !== id) {
+      navigate(`/run/${runId}`, { replace: true });
+    }
+  }, [runId, id, navigate]);
+
   const handleBack = () => {
     if (id) detachRun(id);
     navigate('/dashboard');
@@ -52,16 +60,24 @@ export function Runner() {
 
   return (
     <div className="flex flex-col h-screen w-screen bg-dark-950 text-gray-100 overflow-hidden font-sans">
-      {/* Gradient accent bar */}
       <div className="h-0.5 bg-gradient-to-r from-accent-700 via-accent-500 to-purple-500 animate-gradient-x" />
       
       <ControlHeader 
         connected={connected} 
         runState={runState} 
+        auditLogs={auditLogs}
       />
 
       <div className="flex-1 flex overflow-hidden">
-        <WorkspaceExplorer socket={socket} initialFiles={workspaceFiles} isTimeTravel={!!timeTravelStep} timeTravelFiles={timeTravelFiles || []} />
+        <WorkspaceExplorer 
+          socket={socket} 
+          runId={id}
+          workspacePath={workspacePath}
+          initialFiles={workspaceFiles} 
+          isTimeTravel={!!timeTravelStep} 
+          timeTravelStep={timeTravelStep}
+          timeTravelFiles={timeTravelFiles || []} 
+        />
 
         <main className="flex-1 flex flex-col min-w-[450px] bg-dark-950 border-r border-dark-700/50 relative">
           <div className="px-3 py-2 border-b border-dark-700/50 glass flex items-center justify-between">
@@ -83,7 +99,7 @@ export function Runner() {
               >
                 Code Diff
               </button>
-              {(runState === 'failed' || runState === 'cancelled' || error) && (
+              {(runState === 'failed' || runState === 'cancelled' || runState.startsWith('awaiting_') || error) && (
                 <button 
                   onClick={() => id && retryRun(id)}
                   className="flex items-center gap-1.5 px-3 py-1 bg-green-500/10 hover:bg-green-500/20 text-green-400 rounded-lg text-xs transition-colors border border-green-500/20"
@@ -114,6 +130,7 @@ export function Runner() {
             onHitlResponse={respondToHitl} 
             onReset={reset}
             onRollback={rollback}
+            error={error}
           />
         </main>
 

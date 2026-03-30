@@ -9,7 +9,12 @@ vi.mock('node:child_process', async () => {
     const actual = await vi.importActual('node:child_process') as any;
     return {
         ...actual,
-        execSync: vi.fn()
+        execSync: vi.fn(),
+        execFile: vi.fn((_file, _args, options, callback) => {
+            const cb = typeof options === 'function' ? options : callback;
+            if (cb) cb(null, { stdout: '' }, '');
+            return {} as any;
+        }),
     };
 });
 
@@ -19,7 +24,7 @@ describe('Security: Snapshot Integrity and Error Handling', () => {
 
     beforeAll(async () => {
         runId = 'run-sec-snap-' + Date.now();
-        workspacePath = createWorkspace(runId);
+        workspacePath = await createWorkspace(runId);
         
         // Mock DB responses because setup.ts mocks the whole DB
         vi.mocked(db.run.findUnique).mockResolvedValue({ id: runId } as any);
@@ -27,18 +32,22 @@ describe('Security: Snapshot Integrity and Error Handling', () => {
     });
 
     afterAll(async () => {
-        deleteWorkspace(runId);
+        await deleteWorkspace(runId);
     });
 
     it('should log a SYSTEM audit error if git tag fails', async () => {
         const tx = new TransactionManager(workspacePath, runId);
         
-        // Mock execSync to fail specifically on git tag
-        vi.mocked(child_process.execSync).mockImplementation((command: string) => {
-            if (command.includes('git tag')) {
-                throw new Error('Lock file found or other git error');
+        // Mock execFile to fail specifically on git tag
+        const { execFile } = await import('node:child_process');
+        vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+            const cb = (typeof options === 'function' ? options : callback) as any;
+            if (args?.includes('tag')) {
+                cb(new Error('Lock file found or other git error'), null, 'Lock file found');
+            } else {
+                cb(null, { stdout: '' }, '');
             }
-            return Buffer.from('mock success');
+            return {} as any;
         });
 
         // Trigger logAction which calls git snapshot

@@ -74,7 +74,7 @@ export class CiCdExecutorAgent implements IAgent {
     const sandbox = DockerSandboxManager.getInstance();
     const result = await sandbox.executeInSandbox(context.id, fullCommand, context.workspacePath, {
       image,
-      networkMode: 'none',
+      networkMode: 'bridge', // BUG FIX: Changed from 'none' to 'bridge' to allow npm/pip internet access
       timeoutSeconds: 300
     }, onLog, signal);
 

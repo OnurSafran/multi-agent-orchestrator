@@ -1,4 +1,3 @@
-import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import crypto, { randomUUID } from 'node:crypto';
 import { AuditLogger } from './audit.js';
@@ -19,11 +18,17 @@ export class TransactionManager {
     this.auditLogger = new AuditLogger();
   }
 
-  // Phase 4: Git Lock Contention exponential backoff
-  private async execGitWithRetry(cmd: string, retries = 3, delayMs = 500): Promise<string> {
+  // BUG FIX: Eliminated String Concatenation and maxBuffer constraints 
+  // ensuring protection against OS Command Injection and buffer crashes
+  private async execGitWithRetry(args: string[], retries = 3, delayMs = 500): Promise<string> {
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execFileAsync = promisify(execFile);
+
     for (let i = 0; i < retries; i++) {
       try {
-        return execSync(cmd, { cwd: this.baseDir, stdio: 'pipe' }).toString();
+        const { stdout } = await execFileAsync('git', args, { cwd: this.baseDir, maxBuffer: 10 * 1024 * 1024 });
+        return stdout;
       } catch (e: any) {
         const errMsg = e.stderr?.toString() || e.message || '';
         if (errMsg.includes('index.lock') && i < retries - 1) {
@@ -71,9 +76,11 @@ export class TransactionManager {
         logger.warn(`[TransactionManager] Cannot take snapshot: workspace ${this.baseDir} no longer exists.`);
         return stepId;
       }
-      await this.execGitWithRetry(`git add . && git commit --allow-empty -m "Auto-commit: ${stepId}"`);
-      await this.execGitWithRetry(`git tag -f ${stepId}`);
-      const latestHash = getLatestCommitHash(this.baseDir);
+      await this.execGitWithRetry(['add', '.']);
+      await this.execGitWithRetry(['commit', '--allow-empty', '-m', `Auto-commit: ${stepId}`]);
+      await this.execGitWithRetry(['tag', '-f', stepId]);
+      
+      const latestHash = await getLatestCommitHash(this.baseDir);
 
       await db.run.update({
         where: { id: this.runId },
@@ -153,8 +160,8 @@ export class TransactionManager {
 
     try {
       if (fs.existsSync(this.baseDir)) {
-        // Phase 4: Use git clean -fdx to remove ignored test/cache bleeds during rollback
-        await this.execGitWithRetry(`git reset --hard ${stepId} && git clean -fdx`);
+        await this.execGitWithRetry(['reset', '--hard', stepId]);
+        await this.execGitWithRetry(['clean', '-fdx']);
       }
     } catch (e: any) {
       logger.error(`Git rollback failed: ${e.stderr?.toString() || e.message}`);
@@ -183,7 +190,7 @@ export class TransactionManager {
       where: { id: this.runId },
       data: {
         currentStep: restoredFsmState,
-        latestCommitHash: getLatestCommitHash(this.baseDir),
+        latestCommitHash: await getLatestCommitHash(this.baseDir),
         activeAttemptId: newAttemptId,
         errorMessage: null,
         lastSnapshot: JSON.stringify(xstateSnapshot)
@@ -205,7 +212,7 @@ export class TransactionManager {
   }
 
   public async startTransaction(): Promise<void> {
-    const latestHash = getLatestCommitHash(this.baseDir);
+    const latestHash = await getLatestCommitHash(this.baseDir);
     await db.run.update({
       where: { id: this.runId },
       data: { baseCommitHash: latestHash, latestCommitHash: latestHash }
@@ -217,12 +224,15 @@ export class TransactionManager {
     try {
       let defaultBranch = 'main';
       try {
-        const branches = execSync('git branch --list', { cwd: this.baseDir, stdio: 'pipe' })
-          .toString().trim().split('\n').map(b => b.trim().replace(/^\* \s*/, ''));
+        const branchesOutput = await this.execGitWithRetry(['branch', '--list']);
+        const branches = branchesOutput.trim().split('\n').map(b => b.trim().replace(/^\* \s*/, ''));
         const candidate = branches.find(b => b !== branchName);
         if (candidate) defaultBranch = candidate;
       } catch { /* Fallback to 'main' */ }
-      await this.execGitWithRetry(`git checkout ${defaultBranch} && git merge --no-ff ${branchName} -m "Merge ${branchName} into ${defaultBranch}" && git branch -d ${branchName}`);
+      
+      await this.execGitWithRetry(['checkout', defaultBranch]);
+      await this.execGitWithRetry(['merge', '--no-ff', branchName, '-m', `Merge ${branchName} into ${defaultBranch}`]);
+      await this.execGitWithRetry(['branch', '-d', branchName]);
       logger.info(`[TransactionManager] Merged ${branchName} into ${defaultBranch} and deleted feature branch.`);
     } catch (e: any) {
       if (e.code === 'ENOENT' || !fs.existsSync(this.baseDir)) {
@@ -238,19 +248,20 @@ export class TransactionManager {
     const branchName = `agent-feature/${this.runId}`;
     try {
       if (fs.existsSync(this.baseDir)) {
-        // Phase 4: Use git clean -fdx to remove ignored build/cache artifacts
-        await this.execGitWithRetry(`git reset --hard && git clean -fdx`);
+        await this.execGitWithRetry(['reset', '--hard']);
+        await this.execGitWithRetry(['clean', '-fdx']);
         logger.info(`[TransactionManager] Workspace reset for ${this.runId}.`);
       }
       try {
         if (fs.existsSync(this.baseDir)) {
           let defaultBranch = 'main';
-          const branches = execSync('git branch --list', { cwd: this.baseDir, stdio: 'pipe' })
-            .toString().trim().split('\n').map(b => b.trim().replace(/^\* \s*/, ''));
+          const branchesOutput = await this.execGitWithRetry(['branch', '--list']);
+          const branches = branchesOutput.trim().split('\n').map(b => b.trim().replace(/^\* \s*/, ''));
           const candidate = branches.find(b => b !== branchName);
           if (candidate) defaultBranch = candidate;
 
-          await this.execGitWithRetry(`git checkout ${defaultBranch} && git branch -D ${branchName}`);
+          await this.execGitWithRetry(['checkout', defaultBranch]);
+          await this.execGitWithRetry(['branch', '-D', branchName]);
           logger.info(`[TransactionManager] Deleted feature branch ${branchName}.`);
         }
       } catch {

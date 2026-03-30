@@ -31,11 +31,12 @@ async function main() {
   }
 
   const runId = `run-${Date.now()}`;
-  const workspacePath = createWorkspace(runId);
+  
+  // BUG FIX: Updated to `await` to unblock Node.js Event Loop from sync file operations
+  const workspacePath = await createWorkspace(runId);
   
   logger.info(`🚀 Starting Multi-Agent Orchestrator (Run ID: ${runId}, Workspace: ${workspacePath})`);
 
-  // §6.0 Lifecycle: Create Run record before controller initializes
   await db.run.create({
     data: {
       id: runId,
@@ -86,7 +87,6 @@ async function main() {
         data.conflict_resolutions?.forEach((r: string, i: number) => console.log(`${i+1}. ${r}`));
         const ans = await askUser(chalk.magenta('\nSelect resolution (1-2) or type a custom plan: '));
         
-        // BUG FIX: Add trim to match input gracefully if spaces are added accidentally
         const choice = ans.trim();
         if (choice.match(/^[1-2]$/)) return { type: 'APPROVED', resolutionIndex: parseInt(choice) - 1 };
         return { type: 'REVISED', tweak: choice };
@@ -111,7 +111,7 @@ async function main() {
   const controller = new WorkflowController(actor, { to: () => ({ emit: () => {} }) } as any, runId, cliHitlHandler);
   controller.start();
 
-  actor.send({ type: 'START_RUN', prompt, projectName: 'cli-project', runId, workspacePath });
+  controller.send({ type: 'START_RUN', prompt, projectName: 'cli-project', runId, workspacePath });
 }
 
 main().catch((err: any) => logger.error(`Critical error: ${err.message}`));

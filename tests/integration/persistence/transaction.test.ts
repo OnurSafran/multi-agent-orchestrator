@@ -23,7 +23,11 @@ vi.mock('node:fs', async (importOriginal) => {
 
 vi.mock('child_process', () => ({
   execSync: vi.fn(),
-  execFile: vi.fn(),
+  execFile: vi.fn((_file, _args, options, callback) => {
+    const cb = typeof options === 'function' ? options : callback;
+    if (cb) cb(null, { stdout: '' }, '');
+    return {} as any;
+  }),
 }));
 
 // db is already mocked in setup.ts
@@ -43,7 +47,16 @@ describe('TransactionManager', () => {
       // Mock DB lookups
       vi.mocked(db.run.findUnique).mockResolvedValue({ id: runId, currentStep: 'pm' } as any);
       vi.mocked(db.runSnapshot.upsert).mockResolvedValue({} as any);
-      vi.mocked(execSync).mockReturnValue(Buffer.from('hash123')); // for getLatestCommitHash
+      const { execFile } = await import('child_process');
+      vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+        const cb = (typeof options === 'function' ? options : callback) as any;
+        if (args?.includes('rev-parse')) {
+           cb(null, { stdout: 'hash123' }, '');
+        } else {
+           cb?.(null, { stdout: '' }, '');
+        }
+        return {} as any;
+      });
 
       const stepId = await tx.logAction('DEVELOPER', 'Done', { foo: 'bar' }, undefined, ['a.js'], 'dev-done');
 
@@ -51,8 +64,9 @@ describe('TransactionManager', () => {
       expect(stepId).toContain('dev-done');
       
       // Verify Git calls
-      expect(execSync).toHaveBeenCalledWith(expect.stringContaining('git add . && git commit'), expect.any(Object));
-      expect(execSync).toHaveBeenCalledWith(expect.stringContaining(`git tag -f ${stepId}`), expect.any(Object));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['add', '.']), expect.any(Object), expect.any(Function));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['commit', '--allow-empty']), expect.any(Object), expect.any(Function));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['tag', '-f', stepId]), expect.any(Object), expect.any(Function));
 
       // Verify DB calls
       expect(db.run.update).toHaveBeenCalledWith(expect.objectContaining({
@@ -69,14 +83,23 @@ describe('TransactionManager', () => {
       const mockContext = { prompt: 'hi', currentStep: 'pm' };
       
       vi.mocked(db.runSnapshot.findUnique).mockResolvedValue({ stepId, context: mockContext } as any);
-      vi.mocked(execSync).mockReturnValue(Buffer.from('oldhash'));
+      const { execFile } = await import('child_process');
+      vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+        const cb = (typeof options === 'function' ? options : callback) as any;
+        if (args?.includes('rev-parse')) {
+           cb(null, { stdout: 'oldhash' }, '');
+        } else {
+           cb?.(null, { stdout: '' }, '');
+        }
+        return {} as any;
+      });
 
       const restoredContext = await tx.rollbackToStep(stepId);
 
       expect(restoredContext).toEqual(mockContext);
       
       // Verify Git reset
-      expect(execSync).toHaveBeenCalledWith(expect.stringContaining(`git reset --hard ${stepId}`), expect.any(Object));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['reset', '--hard', stepId]), expect.any(Object), expect.any(Function));
       
       // Verify DB update
       expect(db.run.update).toHaveBeenCalledWith(expect.objectContaining({
@@ -91,37 +114,60 @@ describe('TransactionManager', () => {
 
   describe('commitTransaction', () => {
     it('should merge feature branch into main', async () => {
-      vi.mocked(execSync).mockImplementation((cmd: string) => {
-        if (cmd.includes('branch --list')) return Buffer.from('* main');
-        return Buffer.from('');
+      const { execFile } = await import('child_process');
+      vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+        const cb = (typeof options === 'function' ? options : callback) as any;
+        if (args?.includes('branch') && args?.includes('--list')) {
+           cb(null, { stdout: '* main' }, '');
+        } else {
+           cb?.(null, { stdout: '' }, '');
+        }
+        return {} as any;
       });
       await tx.commitTransaction();
-      expect(execSync).toHaveBeenCalledWith(expect.stringContaining('git checkout main && git merge'), expect.any(Object));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['checkout', 'main']), expect.any(Object), expect.any(Function));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['merge']), expect.any(Object), expect.any(Function));
     });
 
     it('should detect master branch correctly (BUG-O coverage)', async () => {
-      vi.mocked(execSync).mockImplementation((cmd: string) => {
-        if (cmd.includes('branch --list')) return Buffer.from('* master');
-        return Buffer.from('');
+      const { execFile } = await import('child_process');
+      vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+        const cb = (typeof options === 'function' ? options : callback) as any;
+        if (args?.includes('branch') && args?.includes('--list')) {
+           cb(null, { stdout: '* master' }, '');
+        } else {
+           cb?.(null, { stdout: '' }, '');
+        }
+        return {} as any;
       });
       await tx.commitTransaction();
-      expect(execSync).toHaveBeenCalledWith(expect.stringContaining('git checkout master && git merge'), expect.any(Object));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['checkout', 'master']), expect.any(Object), expect.any(Function));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['merge']), expect.any(Object), expect.any(Function));
     });
   });
 
   describe('abortTransaction', () => {
     it('should reset and clean workspace', async () => {
       await tx.abortTransaction();
-      expect(execSync).toHaveBeenCalledWith(expect.stringContaining('git reset --hard && git clean -fd'), expect.any(Object));
+      const { execFile } = await import('child_process');
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['reset', '--hard']), expect.any(Object), expect.any(Function));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['clean', '-fdx']), expect.any(Object), expect.any(Function));
     });
 
     it('should delete the feature branch after resetting workspace (BUG-Q coverage)', async () => {
-      vi.mocked(execSync).mockImplementation((cmd: string) => {
-        if (cmd.includes('branch --list')) return Buffer.from('* main');
-        return Buffer.from('');
+      const { execFile } = await import('child_process');
+      vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+        const cb = (typeof options === 'function' ? options : callback) as any;
+        if (args?.includes('branch') && args?.includes('--list')) {
+           cb(null, { stdout: '* main' }, '');
+        } else {
+           cb?.(null, { stdout: '' }, '');
+        }
+        return {} as any;
       });
       await tx.abortTransaction();
-      expect(execSync).toHaveBeenCalledWith(expect.stringContaining('git checkout main && git branch -D agent-feature/run-123'), expect.any(Object));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['checkout', 'main']), expect.any(Object), expect.any(Function));
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['branch', '-D', 'agent-feature/run-123']), expect.any(Object), expect.any(Function));
     });
   });
 });

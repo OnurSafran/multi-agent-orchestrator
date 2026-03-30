@@ -14,7 +14,7 @@ import { logger } from './logger.js';
 export type HitlHandler = (type: string, data: any) => Promise<any>;
 
 export class WorkflowController {
-  private actor: ReturnType<typeof createActor>;
+  public actor: ReturnType<typeof createActor>; 
   private io: Server;
   private runId: string;
   private hitlHandler?: HitlHandler | undefined;
@@ -33,7 +33,6 @@ export class WorkflowController {
     this.prevAttemptId = '';
   }
 
-  // Encapsulate event sending to prevent external socket handlers from holding stale references
   public send(event: any) {
     if (this.actor) {
       this.actor.send(event);
@@ -47,6 +46,13 @@ export class WorkflowController {
     if (stateValue.startsWith('awaiting_')) return 'awaiting_input';
     return 'running';
   }
+  
+  // BUG FIX: Provides a method to explicitly force evaluation of the current state 
+  // bypassing state-transition guard checks to un-deadlock resumed server runs
+  public forceProcessCurrentState() {
+      const state = this.actor.getSnapshot();
+      this.processState(state.value as string, state.context, '', this.abortController?.signal);
+  }
 
   public start() {
     if (this.isRestarting) return;
@@ -59,8 +65,6 @@ export class WorkflowController {
       this.prevState = state.value as string;
       this.prevAttemptId = context.activeAttemptId;
 
-      // 1. Intercept Rollback Completions IMMEDIATELY before mutating DB state
-      // CRITICAL FIX: If we let it proceed, it will overwrite the restored DB snapshot with 'idle'
       if (state.value === 'idle' && oldState === 'restoring_rollback') {
         await this.handleRollbackComplete(context);
         return;
@@ -225,7 +229,6 @@ export class WorkflowController {
         return stale;
     };
     
-    // CRITICAL BUG FIX: Ensure local txManager extraction so we don't accidentally mutate the readonly proxy `context` object
     let txManager = context.txManager;
     if (!txManager || !(txManager instanceof TransactionManager)) {
       txManager = await TransactionManager.rehydrate(txManager, context.workspacePath, this.runId);
@@ -305,7 +308,8 @@ export class WorkflowController {
 
       case 'architect':
         if (txManager) {
-          const storyTitle = context.selectedStoryIndex !== undefined && context.pmOutput
+          // BUG FIX: Unsafe Array Access - safely checked `context.pmOutput.stories`
+          const storyTitle = context.selectedStoryIndex !== undefined && context.pmOutput?.stories?.[context.selectedStoryIndex]
             ? context.pmOutput.stories[context.selectedStoryIndex].title 
             : context.projectName;
           await txManager.logAction('SYSTEM', `Architecture started for: "${storyTitle}"`, context, undefined, [], 'arch-start').catch((err: any) => logger.error(`logAction (arch-start) failed: ${err.message}`));
@@ -521,7 +525,7 @@ export class WorkflowController {
           );
         }
         try {
-          const newHash = getLatestCommitHash(context.workspacePath);
+          const newHash = await getLatestCommitHash(context.workspacePath);
           await db.run.update({ where: { id: this.runId }, data: { latestCommitHash: newHash } });
         } catch (e: any) {
           logger.error(`[Fixer] Failed to update latestCommitHash: ${e.message}`);

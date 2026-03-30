@@ -51,10 +51,14 @@ export class AuditLogger {
      const stepInfo = await db.auditLog.findFirst({ where: { runId, stepId } });
      if (!stepInfo) return;
      
+     // BUG FIX: Upgraded filtering to 'gte' coupled with a negative stepId filter 
+     // ensuring records sharing the exact same millisecond timestamp are still correctly deleted 
+     // while preserving the targeted rollback snapshot.
      await db.auditLog.deleteMany({
        where: { 
           runId, 
-          timestamp: { gt: stepInfo.timestamp } 
+          timestamp: { gte: stepInfo.timestamp },
+          stepId: { not: stepId }
        }
      });
   }

@@ -47,26 +47,30 @@ export const logger = winston.createLogger({
   ],
 });
 
-// Special helpers for agent prompts/responses to ensure formatting
 export const sanitizeContent = (content: string): string => {
   // 1. Redact markdown code blocks (```...```)
   let sanitized = content.replace(/```[\s\S]*?```/g, '[CODE BLOCK REDACTED]');
   
-  // 2. Redact getWorkspaceContext style file markers: --- File: ... ---
-  // Matches from the end of the header line to the next header or end of string
+  // 2. Redact getWorkspaceContext style file markers
   sanitized = sanitized.replace(/(--- File: .*? ---\n)([\s\S]*?)(?=--- File:|$)/g, '$1[FILE CONTENT REDACTED]\n');
   
   return sanitized;
 };
 
-export const sanitizeObject = (obj: any): any => {
+// FIX: Prevent infinite recursion and serialization crashes on Node native objects like Buffers and Dates
+export const sanitizeObject = (obj: any, seen = new WeakSet()): any => {
   if (!obj || typeof obj !== 'object') return obj;
+  if (seen.has(obj)) return '[Circular]';
+  if (Buffer.isBuffer(obj)) return '[Buffer]';
+  if (obj instanceof Date) return obj.toISOString();
+  
+  seen.add(obj);
   
   if (Array.isArray(obj)) {
-    return obj.map(item => sanitizeObject(item));
+    return obj.map(item => sanitizeObject(item, seen));
   }
   
-  const sanitized = { ...obj };
+  const sanitized: any = { ...obj };
   for (const key in sanitized) {
     if (key === 'content' && typeof sanitized[key] === 'string') {
       sanitized[key] = '[CODE CONTENT REDACTED]';
@@ -75,7 +79,7 @@ export const sanitizeObject = (obj: any): any => {
     } else if (key === 'stderr' && typeof sanitized[key] === 'string') {
       sanitized[key] = '[STDERR REDACTED]';
     } else if (typeof sanitized[key] === 'object') {
-      sanitized[key] = sanitizeObject(sanitized[key]);
+      sanitized[key] = sanitizeObject(sanitized[key], seen);
     }
   }
   return sanitized;

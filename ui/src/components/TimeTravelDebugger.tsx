@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Clock } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import type { AuditLogEntry } from './AuditTrail.js';
+import type { AuditLogEntry } from './AuditTrail';
 
 interface TimeTravelDebuggerProps {
   auditLogs: AuditLogEntry[];
@@ -17,36 +17,57 @@ export const TimeTravelDebugger: React.FC<TimeTravelDebuggerProps> = ({ auditLog
   const [isActive, setIsActive] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  const loadSnapshot = async (index: number) => {
-    if (index >= 0 && snapshots[index]) {
-      setLoading(true);
-      const stepId = snapshots[index].stepId;
-      try {
-        const res = await fetch(`${API_URL}/api/runs/${runId}/history/${stepId}/files`);
-        if (!res.ok) throw new Error('Network response was not ok');
-        const data = await res.json();
-        const tree: string[] = data.files || [];
-        
-        const filePromises = tree.map(async (filepath) => {
-          const contentRes = await fetch(`${API_URL}/api/runs/${runId}/history/${stepId}/files/${encodeURIComponent(filepath)}`);
-          const contentData = await contentRes.json();
-          return { filepath, content: contentData.content || '' };
-        });
-        const files = await Promise.all(filePromises);
-        onTimeTravel(stepId, files);
-      } catch (e) {
-        console.error("Time travel failed:", e);
-      } finally {
-        setLoading(false);
-      }
+  // Safely bound the cursor to valid ranges
+  useEffect(() => {
+    if (snapshots.length > 0 && currentIndex >= snapshots.length) {
+      setCurrentIndex(snapshots.length - 1);
     }
-  };
+  }, [snapshots.length, currentIndex]);
 
-  const handleSliderChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const idx = parseInt(e.target.value);
+  // Debounced execution of the file fetch to prevent backend DDOS on scrub
+  useEffect(() => {
+    if (isActive && snapshots.length > 0 && currentIndex >= 0 && currentIndex < snapshots.length) {
+      setLoading(true);
+      const abortController = new AbortController();
+
+      const timer = setTimeout(async () => {
+        const stepId = snapshots[currentIndex].stepId;
+        try {
+          const res = await fetch(`${API_URL}/api/runs/${runId}/history/${stepId}/files`, {
+            signal: abortController.signal
+          });
+          if (!res.ok) throw new Error('Network response was not ok');
+          const data = await res.json();
+          const tree: string[] = data.files || [];
+          
+          // FIX: Eliminate N+1. Only fetch the tree paths, not contents.
+          // Contents are now fetched lazily by WorkspaceExplorer when selected.
+          const files = tree.map((filepath) => ({ filepath, content: '' }));
+          
+          if (!abortController.signal.aborted) {
+            onTimeTravel(stepId, files);
+          }
+        } catch (e: unknown) {
+          if (e instanceof Error && e.name !== 'AbortError') {
+            console.error("Time travel failed:", e);
+          }
+        } finally {
+          if (!abortController.signal.aborted) {
+            setLoading(false);
+          }
+        }
+      }, 300); // Wait 300ms of inactivity before firing API
+      
+      return () => {
+        clearTimeout(timer);
+        abortController.abort();
+      };
+    }
+  }, [isActive, currentIndex, runId, snapshots, onTimeTravel]);
+
+  const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setIsActive(true);
-    setCurrentIndex(idx);
-    await loadSnapshot(idx);
+    setCurrentIndex(parseInt(e.target.value));
   };
 
   const handleDeactivate = () => {
@@ -72,7 +93,7 @@ export const TimeTravelDebugger: React.FC<TimeTravelDebuggerProps> = ({ auditLog
           <span className="text-[10px] font-bold uppercase tracking-widest text-gray-300">Time Travel</span>
         </div>
         
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center space-x-3 relative">
           <input 
             type="range" 
             min="0" 
@@ -99,7 +120,7 @@ export const TimeTravelDebugger: React.FC<TimeTravelDebuggerProps> = ({ auditLog
               Live View
             </button>
           ) : (
-            <button onClick={() => { setIsActive(true); loadSnapshot(currentIndex); }} className="text-[10px] bg-accent-500/15 text-accent-400 hover:bg-accent-500/25 px-3 py-1.5 rounded-full transition-colors font-bold tracking-wide">
+            <button onClick={() => setIsActive(true)} className="text-[10px] bg-accent-500/15 text-accent-400 hover:bg-accent-500/25 px-3 py-1.5 rounded-full transition-colors font-bold tracking-wide">
               Explore
             </button>
           )}

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Trash2, ExternalLink, Plus, XCircle, RotateCcw, Activity, Zap } from 'lucide-react';
-import { useRunState } from '../hooks/useRunState.js';
+import { Trash2, ExternalLink, Plus, XCircle, RotateCcw, Activity, Zap, AlertTriangle } from 'lucide-react';
+import { useRunState } from '../hooks/useRunState';
 import { motion, AnimatePresence } from 'framer-motion';
 
 type Run = {
@@ -13,15 +13,18 @@ type Run = {
   updatedAt: string;
 };
 
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
+
 export function Dashboard() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [showNewRun, setShowNewRun] = useState(false);
   const navigate = useNavigate();
-  const { socket, connected, startRun, cancelRun, deleteRun } = useRunState();
+  // FIX: Destructure runId to drive programmatic navigation
+  const { socket, connected, runId, startRun, cancelRun, deleteRun, retryRun, error } = useRunState();
 
   const fetchRuns = async () => {
     try {
-      const response = await fetch('http://localhost:3001/api/runs');
+      const response = await fetch(`${API_URL}/api/runs`);
       const data = await response.json();
       setRuns(data);
     } catch (err) {
@@ -34,7 +37,8 @@ export function Dashboard() {
 
     if (socket && connected) {
       socket.emit('JOIN_DASHBOARD');
-      socket.on('RUNS_UPDATED', (updatedRun: any) => {
+      
+      const handleRunsUpdated = (updatedRun: Run) => {
         setRuns(prev => {
           const index = prev.findIndex(r => r.id === updatedRun.id);
           if (index > -1) {
@@ -44,21 +48,29 @@ export function Dashboard() {
           }
           return [updatedRun, ...prev];
         });
-      });
+      };
 
-      socket.on('RUN_DELETED', ({ runId }: { runId: string }) => {
+      const handleRunDeleted = ({ runId }: { runId: string }) => {
         setRuns(prev => prev.filter(r => r.id !== runId));
-      });
-    }
+      };
 
-    return () => {
-      if (socket) {
+      socket.on('RUNS_UPDATED', handleRunsUpdated);
+      socket.on('RUN_DELETED', handleRunDeleted);
+
+      return () => {
         socket.emit('LEAVE_DASHBOARD');
-        socket.off('RUNS_UPDATED');
-        socket.off('RUN_DELETED');
-      }
-    };
+        socket.off('RUNS_UPDATED', handleRunsUpdated);
+        socket.off('RUN_DELETED', handleRunDeleted);
+      };
+    }
   }, [socket, connected]);
+
+  // FIX: Automatically navigate to the newly created project workspace
+  useEffect(() => {
+    if (runId && !showNewRun) {
+      navigate(`/run/${runId}`);
+    }
+  }, [runId, navigate, showNewRun]);
 
   const getStatusColor = (status: string) => {
     switch (status) {
@@ -94,7 +106,7 @@ export function Dashboard() {
         config.gitRepo = gitRepo.trim();
       }
       startRun(config);
-      setShowNewRun(false);
+      setShowNewRun(false); // Triggers the navigation useEffect
     }
   };
 
@@ -130,6 +142,15 @@ export function Dashboard() {
           </button>
         </div>
       </header>
+
+      {error && (
+        <div className="max-w-6xl mx-auto px-8 mb-6 animate-float-in">
+           <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-4 flex items-center gap-3 text-red-400">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <p className="text-sm font-medium">{error}</p>
+           </div>
+        </div>
+      )}
 
       <main className="max-w-6xl mx-auto px-8 pb-12">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -170,9 +191,7 @@ export function Dashboard() {
                   <div className="flex gap-1">
                     {(run.status === 'failed' || run.status === 'cancelled' || run.status === 'awaiting_input') && (
                       <button 
-                        onClick={() => {
-                          socket?.emit('RETRY_RUN', { runId: run.id });
-                        }}
+                        onClick={() => retryRun(run.id)}
                         className="p-1.5 hover:bg-green-500/15 rounded-lg text-green-400 transition-colors"
                         title="Retry Run"
                       >

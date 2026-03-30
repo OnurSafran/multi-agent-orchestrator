@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import ReactDiffViewer, { DiffMethod } from 'react-diff-viewer-continued';
 import { X, RefreshCw, FileCode } from 'lucide-react';
 
@@ -26,22 +26,20 @@ function parseGitDiff(rawDiff: string): FileDiff[] {
   for (const block of diffBlocks) {
     const lines = block.split('\n');
     
-    // Improved path extraction: Look for --- a/ or +++ b/ lines first
+    // FIX: Safely extract filepath based on git diff standard formats.
     let filepath = 'unknown';
-    const oldPathLine = lines.find(l => l.startsWith('--- a/'));
-    const newPathLine = lines.find(l => l.startsWith('+++ b/'));
+    const oldPathLine = lines.find(l => l.startsWith('--- '));
+    const newPathLine = lines.find(l => l.startsWith('+++ '));
     
-    if (newPathLine && newPathLine !== '+++ b/dev/null') {
+    // This allows natural handling of /dev/null
+    if (newPathLine && newPathLine.startsWith('+++ b/')) {
       filepath = newPathLine.slice(6);
-    } else if (oldPathLine && oldPathLine !== '--- a/dev/null') {
+    } else if (oldPathLine && oldPathLine.startsWith('--- a/')) {
       filepath = oldPathLine.slice(6);
     } else {
       // Fallback to diff --git header if no ---/+++ lines (e.g. empty file or mode change only)
       const headerMatch = lines[0]?.match(/a\/(.+)\s+b\/(.+)/);
-      // If we have a fallback, try to be smart about the split
       if (headerMatch) {
-         // Logic: if it's "a/path b/path", we split at " b/"
-         // This is still slightly brittle but better with the ---/+++ primary check
          filepath = headerMatch[2] || headerMatch[1] || 'unknown';
       }
     }
@@ -68,7 +66,6 @@ function parseGitDiff(rawDiff: string): FileDiff[] {
       }
     }
 
-    // If no hunks were found (e.g. mode change only), we still want the file in the list
     files.push({
       filepath,
       oldContent: oldLines.join('\n'),
@@ -85,7 +82,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ runId, onClose }) => {
   const [error, setError] = useState<string | null>(null);
   const [expandedFiles, setExpandedFiles] = useState<Set<string>>(new Set());
 
-  const fetchDiff = async () => {
+  const fetchDiff = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
@@ -97,16 +94,16 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ runId, onClose }) => {
       setFileDiffs(parsed);
       // Expand all by default
       setExpandedFiles(new Set(parsed.map(f => f.filepath)));
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'An unknown error occurred');
     } finally {
       setLoading(false);
     }
-  };
+  }, [runId]);
 
   useEffect(() => {
     fetchDiff();
-  }, [runId]);
+  }, [fetchDiff]);
 
   const toggleFile = (filepath: string) => {
     setExpandedFiles(prev => {

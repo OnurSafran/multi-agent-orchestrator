@@ -139,14 +139,18 @@ export const agentMachine = setup({
           const existingFiles = context.lastBuildCmds?.files || [];
           const mergedFilesMap = new Map<string, any>();
           
+          // BUG FIX: Avoid mutating file arrays via UUID overrides. If elements are string array types 
+          // or missing filepaths, drop them instead of mapping to a generic UUID which duplicates data keys
           existingFiles.forEach((f: any) => {
+             if (!f) return;
              const key = typeof f === 'string' ? f : f.filepath;
-             mergedFilesMap.set(key, f);
+             if (key) mergedFilesMap.set(key, f);
           });
           
           event.files.forEach((f: any) => {
+             if (!f) return;
              const key = typeof f === 'string' ? f : f.filepath;
-             mergedFilesMap.set(key, f);
+             if (key) mergedFilesMap.set(key, f);
           });
 
           const res: any = {
@@ -173,13 +177,15 @@ export const agentMachine = setup({
           const mergedFilesMap = new Map<string, any>();
           
           existingFiles.forEach((f: any) => {
+             if (!f) return;
              const key = typeof f === 'string' ? f : f.filepath;
-             mergedFilesMap.set(key, f);
+             if (key) mergedFilesMap.set(key, f);
           });
           
           event.files.forEach((f: any) => {
+             if (!f) return;
              const key = typeof f === 'string' ? f : f.filepath;
-             mergedFilesMap.set(key, f);
+             if (key) mergedFilesMap.set(key, f);
           });
 
           const res: any = {
@@ -382,9 +388,8 @@ export const agentMachine = setup({
         USER_REJECTED: { target: 'cancelled' }
       }
     },
-    // CRITICAL BUG FIX: Removed `type: 'final'` to ensure RETRY_RUN root transition is not ignored
     cancelled: { id: 'cancelled' },
     failed: { id: 'failed' },
-    done: { type: 'final' }
+    done: { id: 'done' }
   }
 });

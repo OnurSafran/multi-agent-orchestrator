@@ -54,11 +54,10 @@ export const SandboxTerminal: React.FC<SandboxTerminalProps> = ({ socket }) => {
   useEffect(() => {
     if (!socket || !xtermRef.current) return;
 
-    const handleTerminalOutput = (event: any) => {
+    const handleTerminalOutput = (event: string | { data?: string; stdout?: string }) => {
       const outputText = typeof event === 'string' ? event : (event.data || event.stdout || '');
-      // Replace only \n with \r\n for xterm.js compatibility, 
-      // but do NOT append an additional \r\n at the end of every chunk.
-      const formatted = outputText.replace(/\n/g, '\r\n');
+      // Avoid converting \r\n to \r\r\n
+      const formatted = outputText.replace(/\r?\n/g, '\r\n');
       xtermRef.current?.write(formatted);
     };
 

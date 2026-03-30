@@ -65,7 +65,8 @@ export function listWorkspaceFiles(workspacePath: string): { filepath: string, c
         }
 
         const content = fs.readFileSync(fullPath, 'utf8');
-        results.push({ filepath: relativePath, content });
+        // FIX: Always return POSIX paths so the LLM doesn't break string matching rules
+        results.push({ filepath: posixRelativePath, content });
       }
     }
   }
@@ -102,14 +103,15 @@ export function getSpecificFilesContext(workspacePath: string, filePaths: string
         if (!stat.isFile()) continue;
 
         const isLikelyBinary = /\.(jpg|jpeg|png|gif|zip|exe|dll|so|pdf|woff|woff2|ttf|eot|mp4|webm|wav|mp3|ogg)$/i.test(relative);
+        const posixRelative = relative.split(path.sep).join('/');
 
         if (isLikelyBinary) {
-           context += `\n--- File: ${relative} ---\n[Binary file skipped]\n`;
+           context += `\n--- File: ${posixRelative} ---\n[Binary file skipped]\n`;
         } else if (stat.size <= 500 * 1024) {
           const content = fs.readFileSync(safePath, 'utf8');
-          context += `\n--- File: ${relative} ---\n${content}\n`;
+          context += `\n--- File: ${posixRelative} ---\n${content}\n`;
         } else {
-          context += `\n--- File: ${relative} ---\n[File exceeds maximum readable size for injection]\n`;
+          context += `\n--- File: ${posixRelative} ---\n[File exceeds maximum readable size for injection]\n`;
         }
       }
     }
@@ -191,7 +193,11 @@ export function readWorkspaceFileAtStep(workspacePath: string, stepId: string, f
       throw new Error(`Invalid filepath: ${filepath}`);
     }
 
-    const child = spawnSync('git', ['show', `${stepId}:${normalizedPath}`], {
+    // FIX: Git strict internal file fetching format mandates POSIX forward-slashes (/). 
+    // This fixes issues caused on Windows environments utilizing (\) separators.
+    const gitPath = normalizedPath.split(path.sep).join('/');
+    
+    const child = spawnSync('git', ['show', `${stepId}:${gitPath}`], {
       cwd: workspacePath,
       maxBuffer: 1024 * 1024 * 5
     });

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'yaml';
 import { z } from 'zod';
+import { fileURLToPath } from 'node:url';
 
 export const AgentConfigSchema = z.object({
   name: z.string(),
@@ -15,19 +16,31 @@ export const AgentConfigSchema = z.object({
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 
-import { fileURLToPath } from 'url';
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
 export function loadAgentConfig(agentId: string): AgentConfig {
-  const configPath = path.resolve(__dirname, '../../docs/agents', `${agentId}.md`);
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
   
-  if (!fs.existsSync(configPath)) {
-    throw new Error(`Agent configuration not found: ${configPath}`);
+  // BUG FIX: Stabilized config mapping by checking absolute resolution via runtime path 
+  // explicitly falling back to process cwd context for dynamic runtime compatibility.
+  const configPathsToTry = [
+    path.resolve(__dirname, '../../docs/agents', `${agentId}.md`),
+    path.resolve(process.cwd(), 'docs/agents', `${agentId}.md`)
+  ];
+
+  let configPath = '';
+  let content = '';
+
+  for (const cp of configPathsToTry) {
+    if (fs.existsSync(cp)) {
+        configPath = cp;
+        content = fs.readFileSync(configPath, 'utf-8');
+        break;
+    }
   }
 
-  const content = fs.readFileSync(configPath, 'utf-8');
-  
-  // Extract YAML block from markdown
+  if (!content) {
+    throw new Error(`Agent configuration not found for: ${agentId}`);
+  }
+
   const yamlMatch = content.match(/```yaml\s*\n([\s\S]*?)\n```/i);
   if (!yamlMatch || !yamlMatch[1]) {
     throw new Error(`Failed to extract YAML from: ${configPath}`);
@@ -36,5 +49,3 @@ export function loadAgentConfig(agentId: string): AgentConfig {
   const parsedYaml = yaml.parse(yamlMatch[1]);
   return AgentConfigSchema.parse(parsedYaml);
 }
-
-

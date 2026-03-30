@@ -1,6 +1,6 @@
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
-import { Dashboard } from './pages/Dashboard.js';
-import { Runner } from './pages/Runner.js';
+import { Dashboard } from './pages/Dashboard';
+import { Runner } from './pages/Runner';
 
 function App() {
   return (

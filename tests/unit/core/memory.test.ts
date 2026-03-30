@@ -3,9 +3,40 @@ import fs from 'node:fs';
 import { execSync } from 'child_process';
 import { createWorkspace, deleteWorkspace, getLatestCommitHash } from '@/core/memory.js';
 
-vi.mock('fs');
+const { mockExistsSync, mockMkdir, mockRm } = vi.hoisted(() => ({
+  mockExistsSync: vi.fn(),
+  mockMkdir: vi.fn().mockResolvedValue(undefined),
+  mockRm: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: mockExistsSync,
+    default: {
+      ...actual,
+      existsSync: mockExistsSync,
+    }
+  };
+});
+
+vi.mock('node:fs/promises', () => ({
+  default: {
+    mkdir: mockMkdir,
+    rm: mockRm,
+  },
+  mkdir: mockMkdir,
+  rm: mockRm,
+}));
+
 vi.mock('child_process', () => ({
-  execSync: vi.fn()
+  execSync: vi.fn(),
+  execFile: vi.fn((file, args, options, callback) => {
+    const cb = typeof options === 'function' ? options : callback;
+    if (cb) cb(null, { stdout: '' }, '');
+    return {} as any;
+  }),
 }));
 
 describe('Memory Utility', () => {
@@ -18,62 +49,80 @@ describe('Memory Utility', () => {
   });
 
   describe('createWorkspace', () => {
-    it('should initialize a fresh repo when no gitRepo is provided', () => {
+    it('should initialize a fresh repo when no gitRepo is provided', async () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
       
-      const wsPath = createWorkspace(runId);
+      const wsPath = await createWorkspace(runId);
 
-      expect(fs.mkdirSync).toHaveBeenCalledWith(expect.stringContaining(runId), { recursive: true });
-      expect(vi.mocked(execSync)).toHaveBeenCalledWith(`git init`, expect.any(Object));
-      expect(vi.mocked(execSync)).toHaveBeenCalledWith(expect.stringContaining('git commit --allow-empty'), expect.any(Object));
-      expect(vi.mocked(execSync)).toHaveBeenCalledWith(expect.stringContaining(`git checkout -b agent-feature/${runId}`), expect.any(Object));
+      const fsPromises = await import('node:fs/promises');
+      expect(fsPromises.default.mkdir).toHaveBeenCalledWith(expect.stringContaining(runId), { recursive: true });
+      
+      const { execFile } = await import('child_process');
+      expect(vi.mocked(execFile)).toHaveBeenCalledWith(`git`, expect.arrayContaining(['init']), expect.any(Object), expect.any(Function));
+      expect(vi.mocked(execFile)).toHaveBeenCalledWith(`git`, expect.arrayContaining(['commit', '--allow-empty']), expect.any(Object), expect.any(Function));
+      expect(vi.mocked(execFile)).toHaveBeenCalledWith(`git`, expect.arrayContaining(['checkout', '-b', `agent-feature/${runId}`]), expect.any(Object), expect.any(Function));
       expect(wsPath).toContain(runId);
     });
 
-    it('should clone a repo when gitRepo is provided', () => {
+    it('should clone a repo when gitRepo is provided', async () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
       const gitRepo = 'https://github.com/user/repo.git';
 
-      const wsPath = createWorkspace(runId, gitRepo);
+      const wsPath = await createWorkspace(runId, gitRepo);
 
-      expect(vi.mocked(execSync)).toHaveBeenCalledWith(`git clone ${gitRepo} .`, expect.any(Object));
-      expect(vi.mocked(execSync)).toHaveBeenCalledWith(expect.stringContaining('git config user.email'), expect.any(Object));
-      expect(vi.mocked(execSync)).toHaveBeenCalledWith(expect.stringContaining(`git checkout -b agent-feature/${runId}`), expect.any(Object));
+      const { execFile } = await import('child_process');
+      expect(vi.mocked(execFile)).toHaveBeenCalledWith(`git`, expect.arrayContaining(['clone', gitRepo, '.']), expect.any(Object), expect.any(Function));
+      expect(vi.mocked(execFile)).toHaveBeenCalledWith(`git`, expect.arrayContaining(['config', 'user.email']), expect.any(Object), expect.any(Function));
+      expect(vi.mocked(execFile)).toHaveBeenCalledWith(`git`, expect.arrayContaining(['checkout', '-b', `agent-feature/${runId}`]), expect.any(Object), expect.any(Function));
       expect(wsPath).toContain(runId);
     });
 
-    it('should throw and cleanup if clone fails', () => {
+    it('should throw and cleanup if clone fails', async () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(execSync).mockImplementation((cmd: string) => {
-        if (cmd.startsWith('git clone')) throw new Error('Network error');
-        return '' as any;
+      const { execFile } = await import('child_process');
+      vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+        const cb = (typeof options === 'function' ? options : callback) as any;
+        if (args?.includes('clone')) {
+           cb(new Error('Network error'), null, 'Network error');
+        } else {
+           cb(null, { stdout: '' }, '');
+        }
+        return {} as any;
       });
 
-      expect(() => createWorkspace(runId, 'bad-repo')).toThrow('Git clone failed: Network error');
-      expect(fs.rmSync).toHaveBeenCalledWith(expect.stringContaining(runId), { recursive: true, force: true });
+      await expect(createWorkspace(runId, 'bad-repo')).rejects.toThrow('Git clone failed: Network error');
+      const fsPromises = await import('node:fs/promises');
+      expect(fsPromises.default.rm).toHaveBeenCalledWith(expect.stringContaining(runId), { recursive: true, force: true });
     });
   });
 
   describe('deleteWorkspace', () => {
-    it('should delete existing workspace', () => {
+    it('should delete existing workspace', async () => {
       vi.mocked(fs.existsSync).mockReturnValue(true);
-      deleteWorkspace(runId);
-      expect(fs.rmSync).toHaveBeenCalledWith(expect.stringContaining(runId), { recursive: true, force: true });
+      await deleteWorkspace(runId);
+      const fsPromises = await import('node:fs/promises');
+      expect(fsPromises.default.rm).toHaveBeenCalledWith(expect.stringContaining(runId), { recursive: true, force: true });
     });
 
-    it('should do nothing if workspace does not exist', () => {
+    it('should do nothing if workspace does not exist', async () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
-      deleteWorkspace(runId);
-      expect(fs.rmSync).not.toHaveBeenCalled();
+      await deleteWorkspace(runId);
+      const fsPromises = await import('node:fs/promises');
+      expect(fsPromises.rm).not.toHaveBeenCalled();
     });
   });
 
   describe('getLatestCommitHash', () => {
-    it('should return trimmed hash from git', () => {
-      vi.mocked(execSync).mockReturnValue(Buffer.from('abc123hash\n'));
-      const hash = getLatestCommitHash('/tmp/ws');
+    it('should return trimmed hash from git', async () => {
+      const { execFile } = await import('child_process');
+      vi.mocked(execFile).mockImplementation((_file, args, options, callback) => {
+        const cb = (typeof options === 'function' ? options : callback) as any;
+        cb(null, { stdout: 'abc123hash\n' }, '');
+        return {} as any;
+      });
+      const hash = await getLatestCommitHash('/tmp/ws');
       expect(hash).toBe('abc123hash');
-      expect(execSync).toHaveBeenCalledWith('git rev-parse HEAD', { cwd: '/tmp/ws' });
+      expect(execFile).toHaveBeenCalledWith('git', expect.arrayContaining(['rev-parse', 'HEAD']), expect.objectContaining({ cwd: '/tmp/ws' }), expect.any(Function));
     });
   });
 });
