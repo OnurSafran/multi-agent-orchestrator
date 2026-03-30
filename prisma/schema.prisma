@@ -1,0 +1,58 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./orchestrator.db"
+}
+
+model Run {
+  id               String        @id
+  projectName      String
+  originalPrompt   String
+  gitRepo          String?
+  status           String        @default("running")
+  currentStep      String        @default("idle")
+  context          Json
+  activeAttemptId  String?
+  baseCommitHash   String?
+  latestCommitHash String?
+  hitlPayload      Json?
+  errorMessage     String?
+  workspacePath    String
+  lastSnapshot     Json?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+  auditLogs        AuditLog[]
+  snapshots        RunSnapshot[]
+}
+
+model AuditLog {
+  id                String   @id @default(uuid())
+  runId             String
+  stepId            String
+  agentRole         String
+  actionSummary     String
+  userAction        String?
+  artifactsModified Json
+  timestamp         DateTime @default(now())
+  run               Run      @relation(fields: [runId], references: [id], onDelete: Cascade)
+}
+
+model RunSnapshot {
+  id        String   @id @default(uuid())
+  runId     String
+  stepId    String   @unique
+  context   Json
+  createdAt DateTime @default(now())
+  run       Run      @relation(fields: [runId], references: [id], onDelete: Cascade)
+}
+
+model ProjectMemory {
+  id          String   @id @default(uuid())
+  projectName String   @unique
+  techStack   Json
+  globalRules Json
+  updatedAt   DateTime @updatedAt
+}
